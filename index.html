@@ -1,0 +1,246 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Orbit Sim: satellites, debris, close passes and avoidance burns</title>
+<style>
+html,body{margin:0;height:100%;background:#02040a;color:#dde;font:13px system-ui,sans-serif;overflow:hidden}
+#c{position:fixed;inset:0}
+.panel{position:fixed;background:rgba(8,14,28,.88);border:1px solid #234;border-radius:8px;padding:10px 12px}
+#left{top:10px;left:10px;width:290px;max-height:calc(100% - 40px);overflow:auto}
+#right{top:10px;right:10px;width:330px;max-height:calc(100% - 40px);overflow:auto}
+#bottom{bottom:10px;left:50%;transform:translateX(-50%);display:flex;gap:10px;align-items:center}
+h1{font-size:15px;margin:0 0 6px}h2{font-size:13px;margin:10px 0 4px;color:#9cf}
+button{background:#1b3555;color:#eef;border:1px solid #2d5a8a;border-radius:5px;padding:4px 8px;cursor:pointer}
+button:hover{background:#25507f}input[type=number]{width:60px;background:#0b1424;color:#eef;border:1px solid #2d4a6a}
+input[type=text]{width:100%;box-sizing:border-box;background:#0b1424;color:#eef;border:1px solid #2d4a6a;padding:4px}
+.leg span{display:inline-block;width:10px;height:10px;border-radius:5px;margin-right:5px}
+table{border-collapse:collapse;width:100%}td{padding:2px 4px;border-bottom:1px solid #1a2a40}
+.ev{cursor:pointer}.ev:hover{background:#163050}.muted{color:#89a}.warn{color:#f96}.ok{color:#7e7}
+.leg label{display:grid;grid-template-columns:auto 12px 1fr auto;gap:6px;align-items:center;margin:3px 0}.leg span.dot{width:10px;height:10px;border-radius:5px;margin:0}
+.leg span.n{margin:0;width:auto;height:auto}
+@media(max-width:800px){#left{width:auto;right:10px;max-height:26%}#right{top:auto;bottom:64px;left:10px;width:auto;max-height:32%}#bottom{width:calc(100% - 46px);transform:none;left:10px;justify-content:center}}
+#tip{position:fixed;pointer-events:none;background:#000c;padding:3px 6px;border-radius:4px;display:none}
+</style>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
+<script src="vendor/satellite.min.js"></script>
+<script src="orbit-core.js"></script>
+</head><body>
+<canvas id="c"></canvas><div id="tip"></div>
+<div id="left" class="panel">
+  <h1>Orbit Sim</h1>
+  <div class="muted" id="status">Loading CelesTrak elements…</div>
+  <button id="live">Get today's orbits from CelesTrak</button>
+  <h2>Layers</h2><div id="layers" class="leg"></div>
+  <h2>Find object</h2><input type="text" id="search" placeholder="Name or NORAD id (e.g. ISS, 25544)"><div id="results"></div>
+  <h2>Space station passes (precomputed)</h2><div id="fleet" class="muted">No precomputed screen yet.</div>
+  <h2>SGP4 check</h2><div id="valid" class="muted">loading…</div>
+</div>
+<div id="right" class="panel"><h1 id="selName">Click an object</h1><div id="selInfo" class="muted">Drag to orbit, scroll to zoom. Click a dot to select it.</div>
+  <div id="tools" style="display:none">
+  <h2>Close-approach screening</h2>
+  Next <input type="number" id="hrs" value="12" min="1" max="72"> h, report &lt; <input type="number" id="rep" value="25" min="1" max="200"> km
+  <button id="runScreen">Screen</button><div id="screenOut" class="muted"></div>
+  <h2>Dodge everything</h2>
+  Keep every pass over <input type="number" id="tgt" value="15" min="1" max="60"> km <button id="runAvoid">Find smallest burn</button>
+  <div id="avoidOut" class="muted">Searches forward and backward burns made now, then re-checks the new path against the whole catalog.</div>
+  <h2>What-if maneuver (m/s, applied now)</h2>
+  R <input type="number" id="dvR" value="0" step="0.1"> T <input type="number" id="dvT" value="1" step="0.1"> N <input type="number" id="dvN" value="0" step="0.1">
+  <button id="runMan">Apply</button> <button id="clrMan">Clear</button>
+  <div id="manOut" class="muted"></div></div>
+</div>
+<div id="bottom" class="panel"><button id="slower">«</button><span id="speed">1×</span><button id="faster">»</button><button id="nowBtn">Now</button><span id="clock"></span></div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from './vendor/OrbitControls.js';
+const OC = window.OrbitCore, S = window.satellite;
+const K = 1 / 1000; // scene units per km
+const toV = r => new THREE.Vector3(r[0] * K, r[2] * K, -r[1] * K); // ECI(TEME) -> three
+const GROUPS = [
+  { id: 'stations', label: 'Space stations', color: 0xffee55, size: 7, on: true },
+  { id: 'visual', label: 'Brightest satellites', color: 0x55ddff, size: 4, on: true },
+  { id: 'starlink', label: 'Starlink', color: 0x8899ff, size: 2, on: true },
+  { id: 'fengyun-1c-debris', label: 'Fengyun-1C debris (2007 ASAT test)', color: 0xff5544, size: 3, on: true },
+  { id: 'cosmos-2251-debris', label: 'Cosmos 2251 debris (2009 collision)', color: 0xff9933, size: 3, on: true },
+  { id: 'iridium-33-debris', label: 'Iridium 33 debris (2009 collision)', color: 0xff44cc, size: 3, on: true },
+];
+const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('c'), antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(45, 1, 0.01, 1000);
+camera.position.set(14, 9, 18);
+const controls = new OrbitControls(camera, renderer.domElement); controls.enableDamping = true; controls.minDistance = 7.5;
+function resize() { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); }
+addEventListener('resize', resize); resize();
+// stars
+{ const g = new THREE.BufferGeometry(), p = []; for (let i = 0; i < 4000; i++) { const v = new THREE.Vector3().randomDirection().multiplyScalar(300 + Math.random() * 200); p.push(v.x, v.y, v.z); }
+  g.setAttribute('position', new THREE.Float32BufferAttribute(p, 3)); scene.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0x8899aa, size: 0.8, sizeAttenuation: false }))); }
+// Earth (rotates with GMST)
+const earth = new THREE.Group(); scene.add(earth);
+const RE = OC.RE * K;
+const globeMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+earth.add(new THREE.Mesh(new THREE.SphereGeometry(RE * 0.998, 96, 64), globeMat));
+const llv = (lat, lon, r = RE) => { lat *= Math.PI / 180; lon *= Math.PI / 180; return new THREE.Vector3(r * Math.cos(lat) * Math.cos(lon), r * Math.sin(lat), -r * Math.cos(lat) * Math.sin(lon)); };
+{ const pts = []; for (let lat = -60; lat <= 60; lat += 30) for (let lon = 0; lon < 360; lon += 2) pts.push(llv(lat, lon), llv(lat, lon + 2));
+  for (let lon = 0; lon < 360; lon += 30) for (let lat = -88; lat < 88; lat += 2) pts.push(llv(lat, lon), llv(lat + 2, lon));
+  earth.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: 0x1c3d66, transparent: true, opacity: 0.5 }))); }
+fetch('data/land.json').then(r => r.json()).then(rings => { const pts = [];
+  const cv = document.createElement('canvas'); cv.width = 2048; cv.height = 1024; const g2 = cv.getContext('2d'); g2.fillStyle = '#0c2f5c'; g2.fillRect(0, 0, 2048, 1024); g2.fillStyle = '#2f5a4a';
+  for (const l of rings) { g2.beginPath(); l.forEach((c, i) => g2[i ? 'lineTo' : 'moveTo']((c[0] + 180) / 360 * 2048, (90 - c[1]) / 180 * 1024)); g2.closePath(); g2.fill();
+    for (let i = 0; i + 1 < l.length; i++) { const [p, q] = [l[i], l[i + 1]]; if ((Math.abs(p[0]) > 179.9 && Math.abs(q[0]) > 179.9) || p[1] < -89 || q[1] < -89) continue; pts.push(llv(p[1], p[0], RE * 1.001), llv(q[1], q[0], RE * 1.001)); } }
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4; globeMat.map = tex; globeMat.needsUpdate = true;
+  earth.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: 0x7fb8c8, transparent: true, opacity: .55 }))); }).catch(() => {});
+scene.add(new THREE.AmbientLight(0x8899bb, 0.9)); const sun = new THREE.DirectionalLight(0xffffff, 2.6); scene.add(sun);
+// state
+let objs = [], clouds = {}, simTime = new Date('2026-12-25T23:45:00Z'), speed = 1, selected = null, man = null, track = null, manTrack = null, marker = null, evLine = null;
+const status = document.getElementById('status');
+const CT = { 'stations': 'stations', 'visual': 'visual', 'starlink': 'starlink', 'fengyun-1c-debris': 'fengyun-1c-debris', 'cosmos-2251-debris': 'cosmos-2251-debris', 'iridium-33-debris': 'iridium-33-debris' };
+let source = 'saved';
+async function getText(id, live) {
+  if (!live) return fetch('data/' + id + '.tle').then(r => r.text());
+  // CelesTrak asks for no more than one download per group every two hours, so keep a copy that long.
+  const url = `https://celestrak.org/NORAD/elements/gp.php?GROUP=${CT[id]}&FORMAT=tle`, box = await caches.open('celestrak');
+  const hit = await box.match(url); if (hit && Date.now() - +hit.headers.get('x-saved') < 72e5) return hit.text();
+  const r = await fetch(url); if (!r.ok) throw new Error('CelesTrak answered ' + r.status);
+  const t = await r.text(); if (!/^1 /m.test(t)) throw new Error('CelesTrak sent no orbits');
+  await box.put(url, new Response(t, { headers: { 'x-saved': String(Date.now()) } })); return t;
+}
+async function load(live) {
+  const texts = {}; for (const g of GROUPS) texts[g.id] = await getText(g.id, live);
+  Object.values(clouds).forEach(c => scene.remove(c)); objs = []; clouds = {}; document.getElementById('layers').innerHTML = ''; source = live ? 'live' : 'saved';
+  for (const g of GROUPS) {
+    const txt = texts[g.id];
+    const list = OC.parseTLE(txt, g.id); list.forEach(o => o.color = g.color); objs.push(...list);
+    const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(list.length * 3), 3));
+    const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: g.color, size: g.size, sizeAttenuation: false }));
+    pts.userData.list = list; scene.add(pts); clouds[g.id] = pts;
+    const row = document.createElement('label'); row.innerHTML = `<input type="checkbox" checked><span class="dot" style="background:#${g.color.toString(16).padStart(6, '0')}"></span><span class="n">${g.label}</span><span class="n muted">${list.length.toLocaleString()}</span>`;
+    row.querySelector('input').onchange = e => pts.visible = e.target.checked; document.getElementById('layers').appendChild(row);
+  }
+  const ep = objs.map(o => o.rec.jdsatepoch).sort((a, b) => a - b);
+  const jd2d = jd => new Date((jd - 2440587.5) * 864e5).toISOString().slice(0, 10);
+  status.innerHTML = `${objs.length.toLocaleString()} tracked objects. Orbits: ${source === 'live' ? 'CelesTrak, downloaded now' : 'saved copy from CelesTrak'}, measured ${jd2d(ep[0])} to ${jd2d(ep[ep.length - 1])}. ${live ? '' : 'The clock starts when they were saved, because orbits go stale in days. '}Every position on screen is computed here with SGP4.`;
+}
+fetch('validation/results.json').then(r => r.json()).then(v => {
+  document.getElementById('valid').innerHTML = `This build's SGP4 vs Vallado's published verification set: <b class="ok">${v.epochs_compared} epochs, ${v.satellites_compared} satellites</b>, worst position error <b>${(v.worst_position_error_km * 1e6).toFixed(2)} mm</b>.`; }).catch(() => {});
+function loadFleet() { fetch('data/conjunctions.json').then(r => r.json()).then(c => {
+  const box = document.getElementById('fleet');
+  let h = `${c.primaries} station objects vs ${c.catalog.toLocaleString()} objects, ${c.hours} h from ${c.start.slice(0, 16).replace('T', ' ')} UTC: ${c.events.length} passes under ${c.thresholdKm} km.<table>`;
+  c.events.slice(0, 12).forEach((e, i) => h += `<tr class="ev" data-i="${i}"><td>${e.a}<br><span class="muted">${e.b}</span></td><td>${e.missKm.toFixed(2)} km<br><span class="muted">${e.tca.slice(5, 16).replace('T', ' ')}</span></td></tr>`);
+  box.innerHTML = h + '</table>';
+  box.querySelectorAll('.ev').forEach(r => r.onclick = () => { const e = c.events[+r.dataset.i]; const a = objs.find(o => o.norad === e.an), b = objs.find(o => o.norad === e.bn);
+    if (!a || !b) return; select(a); man = null; const tca = new Date(e.tca); simTime = new Date(tca.getTime() - 20e3); speed = 1; showEvent({ other: b, tca }); });
+}).catch(() => {}); }
+document.getElementById('live').onclick = async e => { const b = e.target, keep = selected && selected.norad; b.disabled = true; b.textContent = 'Downloading…';
+  try { await load(true); simTime = new Date(); setSpeed(1); man = null; lastScreen = null; if (manTrack) { scene.remove(manTrack); manTrack = null; } const o = objs.find(x => x.norad === keep) || objs[0]; if (o) select(o); updatePoints(); b.textContent = 'Orbits are up to date'; }
+  catch (err) { b.disabled = false; b.textContent = 'CelesTrak not reachable, still on the saved copy'; } };
+let lastPos = 0;
+function updatePoints() {
+  for (const id in clouds) { const pts = clouds[id]; if (!pts.visible) continue; const arr = pts.geometry.attributes.position.array, list = pts.userData.list;
+    for (let i = 0; i < list.length; i++) { const r = OC.position(list[i], simTime, man);
+      if (r) { arr[3 * i] = r[0] * K; arr[3 * i + 1] = r[2] * K; arr[3 * i + 2] = -r[1] * K; } else { arr[3 * i] = arr[3 * i + 1] = arr[3 * i + 2] = 0; } }
+    pts.geometry.attributes.position.needsUpdate = true; pts.geometry.computeBoundingSphere(); }
+}
+function orbitLine(o, color, useMan) {
+  const pts = [], n = 240, per = o.periodMin * 60e3;
+  for (let i = 0; i <= n; i++) { const r = OC.position(o, new Date(simTime.getTime() + per * i / n), useMan ? man : null); if (r) pts.push(toV(r)); }
+  return new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.9 }));
+}
+function select(o) {
+  selected = o; [track, manTrack].forEach(t => t && scene.remove(t)); manTrack = null; if (evLine) { scene.remove(evLine); evLine = null; }
+  man = null; track = orbitLine(o, o.color); scene.add(track);
+  if (!marker) { marker = new THREE.Mesh(new THREE.SphereGeometry(0.06, 16, 12), new THREE.MeshBasicMaterial({ color: 0xffffff })); scene.add(marker); }
+  document.getElementById('selName').textContent = o.name;
+  document.getElementById('tools').style.display = '';
+  document.getElementById('screenOut').textContent = ''; document.getElementById('avoidOut').textContent = 'Searches forward and backward burns made now, then re-checks the new path against the whole catalog.'; lastScreen = null; document.getElementById('manOut').textContent = '';
+  infoTick(true);
+}
+function infoTick(force) {
+  if (!selected) return; const pv = OC.posVel(selected, simTime); if (!pv) return;
+  const gd = S.eciToGeodetic(pv.position, S.gstime(simTime)), v = Math.hypot(pv.velocity.x, pv.velocity.y, pv.velocity.z);
+  const o = selected, epoch = new Date((o.rec.jdsatepoch - 2440587.5) * 864e5);
+  document.getElementById('selInfo').innerHTML = `<table>
+  <tr><td>NORAD</td><td>${o.norad} <span class="muted">(${GROUPS.find(g => g.id === o.group).label})</span></td></tr>
+  <tr><td>Altitude</td><td>${gd.height.toFixed(1)} km</td></tr><tr><td>Lat / Lon</td><td>${S.degreesLat(gd.latitude).toFixed(2)}°, ${S.degreesLong(gd.longitude).toFixed(2)}°</td></tr>
+  <tr><td>Speed</td><td>${v.toFixed(3)} km/s</td></tr><tr><td>Perigee × apogee</td><td>${o.perigeeKm.toFixed(0)} × ${o.apogeeKm.toFixed(0)} km</td></tr>
+  <tr><td>Inclination</td><td>${o.incDeg.toFixed(2)}°</td></tr><tr><td>Period</td><td>${o.periodMin.toFixed(2)} min</td></tr>
+  <tr><td>TLE epoch</td><td>${epoch.toISOString().slice(0, 16).replace('T', ' ')} UTC <span class="muted">(${((simTime - epoch) / 864e5).toFixed(1)} d old)</span></td></tr></table>`;
+}
+// screening
+document.getElementById('runScreen').onclick = () => {
+  if (!selected) return; const out = document.getElementById('screenOut'); out.textContent = 'Screening…';
+  setTimeout(() => { const t = performance.now();
+    const res = OC.screen(selected, objs, simTime, +document.getElementById('hrs').value, { reportKm: +document.getElementById('rep').value, man });
+    lastScreen = res; renderScreen(res, performance.now() - t); }, 20);
+};
+let lastScreen = null;
+function renderScreen(res, ms) {
+  const out = document.getElementById('screenOut');
+  let h = `${res.screened.toLocaleString()} of ${res.total.toLocaleString()} objects pass the perigee/apogee filter; ${res.events.length} approaches under the threshold (${(ms / 1000).toFixed(1)} s).${man ? ' <span class="warn">Includes your maneuver.</span>' : ''}<table><tr class="muted"><td>Object</td><td>TCA (UTC)</td><td>Miss km</td><td>v<sub>rel</sub></td></tr>`;
+  res.events.slice(0, 40).forEach((e, i) => { h += `<tr class="ev" data-i="${i}"><td>${e.other.name}</td><td>${e.tca.toISOString().slice(5, 19).replace('T', ' ')}</td><td>${e.missKm.toFixed(2)}</td><td>${e.vrelKmS.toFixed(1)}</td></tr>`; });
+  out.innerHTML = h + '</table><div class="muted">Click a row to jump to it. TLE accuracy is about 1 km at epoch and grows with age, so this is a screening, not a collision probability.</div>';
+  out.querySelectorAll('.ev').forEach(r => r.onclick = () => { const e = res.events[+r.dataset.i]; simTime = new Date(e.tca.getTime() - 20e3); speed = 1; showEvent(e); });
+}
+function showEvent(e) { if (evLine) scene.remove(evLine); const a = OC.position(selected, e.tca, man), b = OC.position(e.other, e.tca, man);
+  evLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints([toV(a), toV(b)]), new THREE.LineBasicMaterial({ color: 0xff3333 })); scene.add(evLine);
+  controls.target.copy(toV(a)); camera.position.copy(toV(a).multiplyScalar(1.25)); }
+// smallest burn that clears every pass
+document.getElementById('runAvoid').onclick = e => {
+  if (!selected) return; const btn = e.target, out = document.getElementById('avoidOut'), hrs = +document.getElementById('hrs').value, target = +document.getElementById('tgt').value;
+  const who = selected, t0 = new Date(simTime), t = performance.now(), w = new Worker('avoid-worker.js'), finish = () => { w.terminate(); btn.disabled = false; };
+  btn.disabled = true; out.textContent = `Checking ${objs.length.toLocaleString()} objects over ${hrs} h. This takes a few seconds…`;
+  w.onerror = () => { finish(); out.textContent = 'The search failed to start in this browser.'; };
+  w.onmessage = ({ data: r }) => { finish(); if (selected !== who) return; const secs = ((performance.now() - t) / 1000).toFixed(0);
+    if (!r) { out.textContent = 'This object could not be propagated.'; return; }
+    const wrap = l => l.map(x => ({ ...x, tca: new Date(x.tca), other: objs.find(o => o.norad === x.norad) })), before = wrap(r.before), after = wrap(r.after), b0 = before[0], a0 = after[0];
+    if (r.dv === 0) { out.innerHTML = (r.found ? '<b class="ok">No burn needed.</b>' : `<span class="warn">No burn up to 2 m/s keeps every pass over ${target} km, or does better than staying put.</span>`) + ` The closest pass is ${b0 ? b0.missKm.toFixed(1) + ' km' : 'over 300 km'}.`; return; }
+    man = OC.planManeuver(who, t0, 0, r.dv, 0, Math.max(24, hrs)); if (manTrack) scene.remove(manTrack); manTrack = orbitLine(who, 0x33ff99, true); scene.add(manTrack);
+    out.innerHTML = (r.found ? '' : `<span class="warn">No burn up to 2 m/s keeps every pass over ${target} km. Best available:</span> `) + `Burn <b class="ok">${(Math.abs(r.dv) * 100).toFixed(0)} cm/s ${r.dv > 0 ? 'forward' : 'backward'}</b>. Closest pass goes from <b class="warn">${b0.missKm.toFixed(1)} km</b> (${b0.other.name}) to <b class="ok">${a0 ? a0.missKm.toFixed(1) + ' km' : 'over 100 km'}</b>${a0 ? ` (${a0.other.name})` : ''}. Found in ${secs} s; the burn is now applied.`;
+    lastScreen = { screened: r.screened, total: r.total, events: after.filter(x => x.missKm < target * 2) }; renderScreen(lastScreen, performance.now() - t); };
+  w.postMessage({ tle: objs.map(o => [o.name, o.l1, o.l2].join('\n')).join('\n'), norad: who.norad, t0: +t0, hours: hrs, target });
+};
+// maneuver
+document.getElementById('runMan').onclick = () => {
+  if (!selected) return; const dv = ['dvR', 'dvT', 'dvN'].map(id => +document.getElementById(id).value);
+  const hrs = Math.max(24, +document.getElementById('hrs').value);
+  man = OC.planManeuver(selected, simTime, dv[0], dv[1], dv[2], hrs);
+  if (manTrack) scene.remove(manTrack); manTrack = orbitLine(selected, 0x33ff99, true); scene.add(manTrack);
+  const b = man.before, a = man.after;
+  let h = `|Δv| = ${man.dvMag.toFixed(2)} m/s. Osculating orbit: perigee ${b.perigeeKm.toFixed(1)} → <b>${a.perigeeKm.toFixed(1)}</b> km, apogee ${b.apogeeKm.toFixed(1)} → <b>${a.apogeeKm.toFixed(1)}</b> km, period ${b.periodMin.toFixed(3)} → <b>${a.periodMin.toFixed(3)}</b> min. Green line is the new path (two-body + J2 offset on top of SGP4).`;
+  if (lastScreen && lastScreen.events.length) { const e0 = lastScreen.events[0], d = OC.norm(OC.sub(OC.position(selected, e0.tca, man), OC.position(e0.other, e0.tca, man)));
+    h += `<br>Closest approach from your last screen (${e0.other.name}): ${e0.missKm.toFixed(2)} km → <b class="${d > e0.missKm ? 'ok' : 'warn'}">${d.toFixed(2)} km</b> at the same time. Run Screen again for the full new picture.`; }
+  document.getElementById('manOut').innerHTML = h;
+};
+document.getElementById('clrMan').onclick = () => { man = null; if (manTrack) scene.remove(manTrack); manTrack = null; document.getElementById('manOut').textContent = 'Maneuver cleared.'; };
+// search
+document.getElementById('search').oninput = e => { const q = e.target.value.trim().toUpperCase(); const box = document.getElementById('results'); box.innerHTML = '';
+  if (q.length < 2) return; objs.filter(o => o.name.toUpperCase().includes(q) || String(o.norad) === q).slice(0, 8).forEach(o => {
+    const d = document.createElement('div'); d.className = 'ev'; d.textContent = `${o.name} (${o.norad})`; d.onclick = () => select(o); box.appendChild(d); }); };
+// picking
+const ray = new THREE.Raycaster(); ray.params.Points.threshold = 0.08; const mouse = new THREE.Vector2(); let down = null;
+renderer.domElement.addEventListener('pointerdown', e => down = [e.clientX, e.clientY]);
+function pick(e) { mouse.set(e.clientX / innerWidth * 2 - 1, -e.clientY / innerHeight * 2 + 1); ray.setFromCamera(mouse, camera);
+  const hits = ray.intersectObjects(Object.values(clouds).filter(c => c.visible)); return hits.length ? hits[0].object.userData.list[hits[0].index] : null; }
+renderer.domElement.addEventListener('pointerup', e => { if (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 4) { const o = pick(e); if (o) select(o); } });
+const tip = document.getElementById('tip'); let lastHover = 0;
+renderer.domElement.addEventListener('pointermove', e => { if (performance.now() - lastHover < 60) return; lastHover = performance.now(); const o = pick(e);
+  if (o) { tip.style.display = 'block'; tip.style.left = e.clientX + 12 + 'px'; tip.style.top = e.clientY + 12 + 'px'; tip.textContent = `${o.name} · ${o.perigeeKm.toFixed(0)}×${o.apogeeKm.toFixed(0)} km`; } else tip.style.display = 'none'; });
+// time
+const speeds = [-600, -60, -10, 0, 1, 10, 60, 300, 600, 1800];
+const setSpeed = s => { speed = s; document.getElementById('speed').textContent = s + '×'; };
+document.getElementById('faster').onclick = () => setSpeed(speeds[Math.min(speeds.length - 1, speeds.indexOf(speed) + 1)] ?? 1);
+document.getElementById('slower').onclick = () => setSpeed(speeds[Math.max(0, speeds.indexOf(speed) - 1)] ?? 1);
+document.getElementById('nowBtn').onclick = () => { simTime = new Date(); setSpeed(1); };
+let last = performance.now(), lastInfo = 0;
+function frame(now) {
+  const dt = (now - last) / 1000; last = now; simTime = new Date(simTime.getTime() + dt * 1000 * speed);
+  earth.rotation.y = S.gstime(simTime);
+  // sun direction (low-precision almanac)
+  const d = (simTime / 864e5 + 2440587.5) - 2451545, g = (357.529 + 0.98560028 * d) * Math.PI / 180, q = 280.459 + 0.98564736 * d;
+  const L = (q + 1.915 * Math.sin(g) + 0.02 * Math.sin(2 * g)) * Math.PI / 180, eps = 23.439 * Math.PI / 180;
+  sun.position.copy(toV([Math.cos(L), Math.cos(eps) * Math.sin(L), Math.sin(eps) * Math.sin(L)]).multiplyScalar(1000));
+  if (now - lastPos > (Math.abs(speed) <= 1 ? 250 : Math.abs(speed) <= 60 ? 66 : 33)) { updatePoints(); lastPos = now; }
+  if (selected) { const r = OC.position(selected, simTime, man); if (r) marker.position.copy(toV(r)); if (now - lastInfo > 250) { infoTick(); lastInfo = now; } }
+  document.getElementById('clock').textContent = simTime.toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
+  controls.update(); renderer.render(scene, camera); requestAnimationFrame(frame);
+}
+load().then(() => { const iss = objs.find(o => o.norad === 25544); if (iss) select(iss); loadFleet(); requestAnimationFrame(frame); window.__ready = true; });
+window.__app = { get objs() { return objs; }, select, OC };
+</script></body></html>
